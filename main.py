@@ -1,4 +1,5 @@
-import gc
+import gc, os
+from datetime import datetime
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -12,6 +13,7 @@ from transformers import AutoImageProcessor, AutoModel
 
 from kd_vit2cnn.dataloaders import CustomDataLoader
 from kd_vit2cnn.datasets import SimpleImageDataset
+from kd_vit2cnn.helpers import EarlyStopping
 from kd_vit2cnn.modules import CNNWithFeatureProjector
 from kd_vit2cnn.utils import get_image_files, random_split
 
@@ -37,6 +39,8 @@ def get_tv_model(model_name: str, weights: tv_models.WeightsEnum, freeze: bool=F
     return model, transforms
 
 def distillation_step():
+    start_time = datetime.now()
+
     # The teacher model, a ViT
     teacher_model, teacher_processor = \
         get_hf_model("facebook/dinov3-vith16plus-pretrain-lvd1689m", freeze=True)
@@ -87,14 +91,30 @@ def distillation_step():
         shuffle=False
     )
 
-    optimizer = torch.optim.AdamW(student_model.parameters(), lr=1e-4)
+    optimizer = torch.optim.AdamW(student_model.parameters(), lr=1e-3)
+    lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer=optimizer,
+        mode="min",
+        factor=0.1,
+        patience=5,
+        threshold=0.01,
+        threshold_mode="rel",
+        cooldown=1,
+        min_lr=1e-6,
+    )
+    earlystopping = EarlyStopping(patience=10, min_delta=0.005, mode="min")
 
     total_epochs = 50
     grad_accum_batch = 1
 
     train_losses = []
     val_losses = []
+    earlystopped = None
     for epoch_i in range(total_epochs):
+        if earlystopped:
+            print("Early stopped.")
+            break
+
         for phase in ("train", "val"):
             if phase == "train":
                 dataloader = train_dataloader
@@ -106,7 +126,7 @@ def distillation_step():
 
             epoch_losses = []
             batch_cnt = 0
-            with tqdm(dataloader, desc=f"Epoch {epoch_i+1}/{total_epochs} - Phase {phase}", ascii=True) as pbar:
+            with tqdm(dataloader, desc=f"Epoch {epoch_i+1}/{total_epochs} - {phase}", ascii=True) as pbar:
                 for batch_idx, (teacher_inputs, student_inputs) in enumerate(pbar):
                     batch_cnt += 1
 
@@ -114,7 +134,11 @@ def distillation_step():
                     with torch.no_grad():
                         teacher_inputs = teacher_inputs.to(teacher_model.device)
                         teacher_outputs = teacher_model(**teacher_inputs)
-                        teacher_outputs = teacher_outputs.last_hidden_state[:, 5:] # Take only the patch token
+                        teacher_outputs = teacher_outputs.last_hidden_state[:, 1:] # Take only the patch token
+                        teacher_outputs = F.adaptive_avg_pool1d(
+                            teacher_outputs.transpose(1, 2),
+                            output_size=int(target_spatial_size[0] * target_spatial_size[1])
+                        ).transpose(1, 2) # Pooling across token dimension
 
                     # Get student model's output (after projection)
                     with torch.set_grad_enabled(phase == "train"):
@@ -136,14 +160,34 @@ def distillation_step():
                             optimizer.zero_grad()
 
             epoch_loss = np.array(epoch_losses).mean().item()
+
             if phase == "train":
                 train_losses.append(epoch_loss)
             else:
                 val_losses.append(epoch_loss)
+                lr_scheduler.step(epoch_loss)
+                earlystopped = earlystopping.check(epoch_loss)
+                improving = not earlystopping.is_stagnant
+                if earlystopped or improving:
+                    # Save checkpoint
+                    checkpoint = {
+                        "epoch"         : epoch_i,
+                        "model"         : student_model.state_dict(),
+                        "optimizer"     : optimizer.state_dict(),
+                        "lr_scheduler"  : lr_scheduler.state_dict(),
+                        "earlystopping" : earlystopping.state_dict(),
+                        "train_losses"  : train_losses,
+                        "val_losses"    : val_losses,
+                    }
+                    checkpoint_path = \
+                        f"checkpoints/distillation/{start_time.strftime('%Y-%m-%d')}/{start_time.strftime('%H-%M-%S')}/epoch-{epoch_i+1}.pt"
+                    os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+                    torch.save(checkpoint, checkpoint_path)
 
             torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
             gc.collect()
+
+        print(f"Train loss: {train_losses[epoch_i]:.4f}, val loss: {val_losses[epoch_i]:.4f}")
 
     # Visualize losses
     plt.plot(train_losses, label="Train Loss")
