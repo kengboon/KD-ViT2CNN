@@ -1,15 +1,17 @@
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
 import torchvision.models as tv_models
 import torchvision.transforms as T
 from tqdm import tqdm
 from transformers import AutoImageProcessor, AutoModel
 
+from kd_vit2cnn.dataloaders import CustomDataLoader
 from kd_vit2cnn.datasets import SimpleImageDataset
 from kd_vit2cnn.modules import CNNWithFeatureProjector
+from kd_vit2cnn.utils import get_image_files, random_split
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -31,7 +33,7 @@ def get_tv_model(model_name: str, weights: tv_models.WeightsEnum, freeze: bool=F
             p.requires_grad = False
     return model, transforms
 
-def main():
+def distillation_step():
     # The teacher model, a ViT
     teacher_model, teacher_processor = \
         get_hf_model("facebook/dinov3-vith16plus-pretrain-lvd1689m", freeze=True)
@@ -41,7 +43,11 @@ def main():
     # The student model, a CNN
     student_model, student_transforms = \
         get_tv_model("mobilenet_v3_large", tv_models.MobileNet_V3_Large_Weights.DEFAULT)
-    student_feature_ch = 960    # Last layer output channel, note: MobileNetv3_small: 576, large: 960
+    student_transforms = T.Compose([
+        T.ToTensor(),
+        student_transforms
+    ])
+    student_feature_ch = 960    # Last layer output channel, note: MobileNetV3 Small: 576, Large: 960
 
     patch_size = 16     # Patch size of ViT
     image_size = 224    # Input image size of CNN
@@ -53,37 +59,92 @@ def main():
         CNNWithFeatureProjector(student_model.features, student_feature_ch, teacher_emb_dim, target_spatial_size)
     student_model = student_model.to(device)
 
-    train_dataset = SimpleImageDataset("images/train-0/all")
-    val_dataset = SimpleImageDataset("images/train-0/all")
+    image_files = get_image_files("images/mixed")
+    train_images, val_images = random_split(image_files, ratio=0.8)
+    print(f"Total: {len(image_files)}, Train: {len(train_images)}, Val: {len(val_images)}")
+
+    train_dataset = SimpleImageDataset(images=train_images)
+    val_dataset = SimpleImageDataset(images=val_images)
+
+    train_dataloader = CustomDataLoader(
+        dataset=train_dataset,
+        processor=teacher_processor,
+        transforms=student_transforms,
+        transforms_v1=True,
+        batch_size=32,
+        shuffle=False
+    )
+
+    val_dataloader = CustomDataLoader(
+        dataset=val_dataset,
+        processor=teacher_processor,
+        transforms=student_transforms,
+        transforms_v1=True,
+        batch_size=32,
+        shuffle=False
+    )
 
     optimizer = torch.optim.Adam(student_model.parameters(), lr=1e-3)
 
-    all_losses = []
-    for _ in tqdm(range(10), ascii=True):
-        optimizer.zero_grad() # Reset gradient at each epoch
-        i_losses = []
-        for image_idx, image in enumerate(train_dataset):
-            # Get teacher model's output
-            with torch.no_grad():
-                teacher_inputs = teacher_processor(images=[image], return_tensors="pt").to(teacher_model.device)
-                teacher_outputs = teacher_model(**teacher_inputs)
-                teacher_outputs = teacher_outputs.last_hidden_state[:, 5:] # Take only the patch token
+    total_epoch = 50
+    grad_accum_batch = 1
 
-            # Get student model's output (after projection)
-            image = T.ToTensor()(image)
-            student_input = student_transforms(image).unsqueeze(0).to(student_model.device)
-            student_output = student_model(student_input)
+    train_losses = []
+    val_losses = []
+    for _ in tqdm(range(total_epoch), ascii=True):
+        for phase in ("train", "val"):
+            if phase == "train":
+                dataloader = train_dataloader
+                student_model.train()
+                optimizer.zero_grad() # Reset gradient at each epoch
+            else:
+                dataloader = val_dataloader
+                student_model.eval()
 
-            loss = F.cosine_similarity(teacher_outputs, student_output)
-            loss = (1 - loss).mean()
-            loss.backward()
+            epoch_losses = []
+            batch_cnt = 0
+            for batch_idx, (teacher_inputs, student_inputs) in enumerate(dataloader):
+                batch_cnt += 1
 
-            if image_idx == len(train_dataset) - 1:
-                optimizer.step()
+                # Get teacher model's output
+                with torch.no_grad():
+                    teacher_inputs = teacher_inputs.to(teacher_model.device)
+                    teacher_outputs = teacher_model(**teacher_inputs)
+                    teacher_outputs = teacher_outputs.last_hidden_state[:, 5:] # Take only the patch token
 
-            i_losses.append(loss.item())
-        all_losses.append(np.array(i_losses).mean())
-    print(all_losses)
+                # Get student model's output (after projection)
+                with torch.set_grad_enabled(phase == "train"):
+                    if isinstance(student_inputs, (list, np.ndarray)):
+                        student_inputs = torch.stack(student_inputs)
+                    student_inputs = student_inputs.to(student_model.device)
+                    student_outputs = student_model(student_inputs)
+
+                    cosine_similarity = F.cosine_similarity(teacher_outputs, student_outputs)
+                    loss = (1 - cosine_similarity).mean()
+                    epoch_losses.append(loss.item())
+
+                if phase == "train":
+                    loss.backward()
+
+                    if (batch_cnt >= grad_accum_batch) or (batch_idx == len(train_dataloader) - 1):
+                        optimizer.step()
+                        batch_cnt = 0
+                        optimizer.zero_grad()
+
+            epoch_loss = np.array(epoch_losses).mean().item()
+            if phase == "train":
+                train_losses.append(epoch_loss)
+            else:
+                val_losses.append(epoch_loss)
+
+    # Visualize losses
+    plt.plot(train_losses, label="Train Loss")
+    plt.plot(val_losses, label="Val Loss")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.legend()
+    plt.grid(True)
+    plt.show()
 
 if __name__ == "__main__":
-    main()
+    distillation_step()
