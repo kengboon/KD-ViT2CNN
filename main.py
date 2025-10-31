@@ -1,3 +1,5 @@
+import gc
+
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -13,6 +15,7 @@ from kd_vit2cnn.datasets import SimpleImageDataset
 from kd_vit2cnn.modules import CNNWithFeatureProjector
 from kd_vit2cnn.utils import get_image_files, random_split
 
+torch.backends.cudnn.benchmark = True
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 def get_hf_model(model_id: str, freeze: bool=False):
@@ -137,6 +140,10 @@ def distillation_step():
                 train_losses.append(epoch_loss)
             else:
                 val_losses.append(epoch_loss)
+
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+            gc.collect()
 
     # Visualize losses
     plt.plot(train_losses, label="Train Loss")
