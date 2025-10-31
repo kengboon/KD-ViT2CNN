@@ -60,7 +60,7 @@ def distillation_step():
     student_model = student_model.to(device)
 
     image_files = get_image_files("images/mixed")
-    train_images, val_images = random_split(image_files, ratio=0.8)
+    train_images, val_images = random_split(image_files, ratio=0.8, seed=42)
     print(f"Total: {len(image_files)}, Train: {len(train_images)}, Val: {len(val_images)}")
 
     train_dataset = SimpleImageDataset(images=train_images)
@@ -84,14 +84,14 @@ def distillation_step():
         shuffle=False
     )
 
-    optimizer = torch.optim.Adam(student_model.parameters(), lr=1e-3)
+    optimizer = torch.optim.AdamW(student_model.parameters(), lr=1e-4)
 
-    total_epoch = 50
+    total_epochs = 50
     grad_accum_batch = 1
 
     train_losses = []
     val_losses = []
-    for _ in tqdm(range(total_epoch), ascii=True):
+    for epoch_i in range(total_epochs):
         for phase in ("train", "val"):
             if phase == "train":
                 dataloader = train_dataloader
@@ -103,33 +103,34 @@ def distillation_step():
 
             epoch_losses = []
             batch_cnt = 0
-            for batch_idx, (teacher_inputs, student_inputs) in enumerate(dataloader):
-                batch_cnt += 1
+            with tqdm(dataloader, desc=f"Epoch {epoch_i+1}/{total_epochs} - Phase {phase}", ascii=True) as pbar:
+                for batch_idx, (teacher_inputs, student_inputs) in enumerate(pbar):
+                    batch_cnt += 1
 
-                # Get teacher model's output
-                with torch.no_grad():
-                    teacher_inputs = teacher_inputs.to(teacher_model.device)
-                    teacher_outputs = teacher_model(**teacher_inputs)
-                    teacher_outputs = teacher_outputs.last_hidden_state[:, 5:] # Take only the patch token
+                    # Get teacher model's output
+                    with torch.no_grad():
+                        teacher_inputs = teacher_inputs.to(teacher_model.device)
+                        teacher_outputs = teacher_model(**teacher_inputs)
+                        teacher_outputs = teacher_outputs.last_hidden_state[:, 5:] # Take only the patch token
 
-                # Get student model's output (after projection)
-                with torch.set_grad_enabled(phase == "train"):
-                    if isinstance(student_inputs, (list, np.ndarray)):
-                        student_inputs = torch.stack(student_inputs)
-                    student_inputs = student_inputs.to(student_model.device)
-                    student_outputs = student_model(student_inputs)
+                    # Get student model's output (after projection)
+                    with torch.set_grad_enabled(phase == "train"):
+                        if isinstance(student_inputs, (list, np.ndarray)):
+                            student_inputs = torch.stack(student_inputs)
+                        student_inputs = student_inputs.to(student_model.device)
+                        student_outputs = student_model(student_inputs)
 
-                    cosine_similarity = F.cosine_similarity(teacher_outputs, student_outputs)
-                    loss = (1 - cosine_similarity).mean()
-                    epoch_losses.append(loss.item())
+                        cosine_similarity = F.cosine_similarity(teacher_outputs, student_outputs)
+                        loss = (1 - cosine_similarity).mean()
+                        epoch_losses.append(loss.item())
 
-                if phase == "train":
-                    loss.backward()
+                    if phase == "train":
+                        loss.backward()
 
-                    if (batch_cnt >= grad_accum_batch) or (batch_idx == len(train_dataloader) - 1):
-                        optimizer.step()
-                        batch_cnt = 0
-                        optimizer.zero_grad()
+                        if (batch_cnt >= grad_accum_batch) or (batch_idx == len(train_dataloader) - 1):
+                            optimizer.step()
+                            batch_cnt = 0
+                            optimizer.zero_grad()
 
             epoch_loss = np.array(epoch_losses).mean().item()
             if phase == "train":
