@@ -63,7 +63,15 @@ def distillation_step():
 
     # Connect student network's backbone to feature projector
     student_model = \
-        CNNWithFeatureProjector(student_model.features, student_feature_ch, teacher_emb_dim, target_spatial_size)
+        CNNWithFeatureProjector(
+            student_model.features,
+            student_feature_ch,
+            teacher_emb_dim,
+            target_spatial_size,
+            resize_mode="bicubic",
+            use_layernorm=True,
+            use_pos_embed=False
+            )
     student_model = student_model.to(device)
 
     image_files = get_image_files("images/mixed")
@@ -148,7 +156,9 @@ def distillation_step():
                         student_outputs = student_model(student_inputs)
 
                         cosine_similarity = F.cosine_similarity(teacher_outputs, student_outputs)
-                        loss = (1 - cosine_similarity).mean()
+                        loss_cos = (1 - cosine_similarity).mean()
+                        loss_mse = F.mse_loss(teacher_outputs, student_outputs)
+                        loss = loss_cos + 0.1 * loss_mse
                         epoch_losses.append(loss.item())
 
                     if phase == "train":
