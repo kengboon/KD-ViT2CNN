@@ -27,7 +27,7 @@ class FeatureProjector(nn.Module):
             self.ln = nn.LayerNorm(out_channels)
         if use_pos_embed:
             num_tokens = target_spatial_size[0] * target_spatial_size[1]
-            self.pos_embed = nn.Parameter(torch.zero(1, num_tokens, out_channels))
+            self.pos_embed = nn.Parameter(torch.zeros(1, num_tokens, out_channels))
             nn.init.trunc_normal_(self.pos_embed, std=0.2)
 
     def forward(self, cnn_features):
